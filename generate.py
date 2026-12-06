@@ -6,6 +6,7 @@ import os.path
 import re
 import shutil
 import sys
+import zlib
 from io import BufferedIOBase
 from pathlib import Path
 from threading import current_thread
@@ -22,6 +23,8 @@ from modules.utils import get_index, check_in_pattern_list, to_int_list, \
     add_padding, get_or_default, available_columns, trim_to, is_valid
 
 __version__ = '1.9.12-SNAPSHOT'
+
+HASH_TYPE = 'sha1'
 
 PROGRESSBAR: Optional[MultiThreadedProgressBar] = None
 
@@ -105,6 +108,16 @@ BAD_REGEX = re.compile(re.escape('[b]'), re.IGNORECASE)
 ZIP_REGEX = re.compile(r'\.zip$', re.IGNORECASE)
 ALPHABETICAL_REGEX = re.compile(r'^[a-z]', re.IGNORECASE)
 
+INFORMATIONAL_EXTENSIONS = {
+    'txt', 'nfo', 'xml', 'json', 'yaml', 'yml', 'md', 'markdown',
+    'html', 'htm', 'ini', 'cfg', 'conf', 'log',
+    'md5', 'sha1', 'sfv', 'crc',
+    'm3u', 'm3u8', 'pls',
+    'jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'tif', 'tiff',
+    'pdf', 'doc', 'docx', 'rtf', 'odt',
+    'srm', 'sav', 'state',
+}
+
 
 def parse_revision(name: str) -> str:
     return get_or_default(REV_REGEX.search(name), '0')
@@ -174,22 +187,28 @@ def is_present(code: str, region_data: List[RegionData]) -> bool:
 def validate_dat(file: Path, use_hashes: bool) -> None:
     root = datafile.parse(file, silence=True)
     has_cloneof = False
-    lacks_sha1 = False
+    lacks_hash = False
     offending_entry = ''
     for game in root.game:
         if game.cloneof:
             has_cloneof = True
             break
-    for game in root.game:
-        for game_rom in game.rom:
-            if not game_rom.sha1:
-                lacks_sha1 = True
-                offending_entry = game.name
+    if use_hashes:
+        for game in root.game:
+            for game_rom in game.rom:
+                if getattr(game_rom, 'status', None) == 'nodump':
+                    continue
+                if not getattr(game_rom, HASH_TYPE, None):
+                    lacks_hash = True
+                    offending_entry = game.name
+                    break
+            if lacks_hash:
                 break
-    if use_hashes and lacks_sha1:
+    if lacks_hash:
         sys.exit(
-            'ERROR: Cannot use hash information because DAT lacks SHA1 digests '
-            'for [%s].' % offending_entry)
+            'ERROR: Cannot use %s hash information because DAT lacks %s '
+            'digests for [%s].' % (
+                HASH_TYPE.upper(), HASH_TYPE.upper(), offending_entry))
     if not has_cloneof:
         print('This DAT *seems* to be a Standard DAT', file=sys.stderr)
         print(
@@ -272,11 +291,25 @@ def parse_games(
         for release in game.release:
             if release.region and not is_present(release.region, region_data):
                 region_data.append(get_region_data(release.region))
+        if not region_data:
+            # Arcade DATs (FB Neo/MAME) carry no region info in the name
+            # nor in <release>; fall back to UNK so the game becomes
+            # a candidate
+            region_data = [get_region_data('UNK')]
         languages = parse_languages(game.name)
         if not languages:
             languages = get_languages(region_data)
         parent_name = game.cloneof if game.cloneof else game.name
         region_codes = [rd.code for rd in region_data]
+        if game.romof and game.rom:
+            own_roms = [r for r in game.rom
+                        if not getattr(r, 'merge', None)]
+            if not own_roms:
+                log('WARNING [%s]: all ROMs inherited via merge, skipping'
+                    % game.name)
+                continue
+        else:
+            own_roms = game.rom if game.rom else []
         game_entries: List[GameEntry] = []
         for region in region_codes:
             game_entries.append(
@@ -294,7 +327,7 @@ def parse_games(
                     proto,
                     is_parent,
                     game.name,
-                    game.rom if game.rom else []))
+                    own_roms))
         if game_entries:
             if parent_name not in games:
                 games[parent_name] = game_entries
@@ -327,8 +360,8 @@ def language_value(
 
 def index_files(
         input_dir: Path,
-        dat_file: Path) -> Dict[str, Optional[Path]]:
-    result: Dict[str, Optional[Path]] = {}
+        dat_file: Path) -> Dict[str, List[Path]]:
+    result: Dict[str, List[Path]] = {}
     also_check_archive: bool = False
     root = datafile.parse(dat_file, silence=True)
     global RULES
@@ -336,7 +369,9 @@ def index_files(
         RULES = get_header_rules(root)
     for game in root.game:
         for rom_entry in game.rom:
-            result[rom_entry.sha1.lower()] = None
+            value = getattr(rom_entry, HASH_TYPE, None)
+            if value:
+                result[normalize_hash(value)] = []
             also_check_archive |= bool(ZIP_REGEX.search(rom_entry.name))
     print('Scanning directory: %s\033[K' % input_dir, file=sys.stderr)
     files_data = []
@@ -407,9 +442,8 @@ def index_files(
 
         for intermediate_result in intermediate_results:
             for key, value in intermediate_result.items():
-                if key in result and not \
-                        (result[key] and is_zipfile(result[key])):
-                    result[key] = value
+                if key in result and value not in result[key]:
+                    result[key].append(value)
     return result
 
 
@@ -441,15 +475,20 @@ def process_file(
                 for file_info in infos:
                     if file_info.is_dir():
                         continue
-                    file_size = file_info.file_size
-                    with compressed_file.open(file_info) as internal_file:
-                        digest = compute_hash(file_size, internal_file)
-                        result[digest] = full_path
-                        if DEBUG:
-                            log("DEBUG: Scan result for file [%s]: %s"
-                                % (
-                                    "%s:%s" % (full_path, file_info.filename),
-                                    digest))
+                    if HASH_TYPE == 'crc' and not RULES:
+                        # Shortcut: CRC is already stored in the ZIP's
+                        # central directory, no need to decompress
+                        digest = format(file_info.CRC & 0xFFFFFFFF, '08x')
+                    else:
+                        file_size = file_info.file_size
+                        with compressed_file.open(file_info) as internal_file:
+                            digest = compute_hash(file_size, internal_file)
+                    result[digest] = full_path
+                    if DEBUG:
+                        log("DEBUG: Scan result for file [%s]: %s"
+                            % (
+                                "%s:%s" % (full_path, file_info.filename),
+                                digest))
         except Exception as e:
             print(
                 'Error while reading file [%s]: %s\033[K' % (full_path, e),
@@ -472,23 +511,46 @@ def process_file(
     return result
 
 
+def normalize_hash(value: str) -> str:
+    value = value.strip().lower()
+    if HASH_TYPE == 'crc':
+        value = value.zfill(8)
+    return value
+
+
 def compute_hash(
         file_size: int,
         internal_file: Union[BufferedIOBase, IO[bytes]]) -> str:
-    hasher = hashlib.sha1()
+    if HASH_TYPE == 'sha1':
+        hasher = hashlib.sha1()
+    elif HASH_TYPE == 'md5':
+        hasher = hashlib.md5()
+    elif HASH_TYPE == 'crc':
+        hasher = None
+    else:
+        raise ValueError('Unsupported hash type: %s' % HASH_TYPE)
+    crc = 0
     if RULES and file_size <= MAX_FILE_SIZE:
         file_bytes = internal_file.read()
         for rule in RULES:
             if rule.test(file_bytes):
                 file_bytes = rule.apply(file_bytes)
-        hasher.update(file_bytes)
+        if hasher:
+            hasher.update(file_bytes)
+        else:
+            crc = zlib.crc32(file_bytes, crc)
     else:
         while True:
             chunk = internal_file.read(CHUNK_SIZE)
             if not chunk:
                 break
-            hasher.update(chunk)
-    return hasher.hexdigest().lower()
+            if hasher:
+                hasher.update(chunk)
+            else:
+                crc = zlib.crc32(chunk, crc)
+    if hasher:
+        return hasher.hexdigest().lower()
+    return format(crc & 0xFFFFFFFF, '08x')
 
 
 def main(argv: List[str]):
@@ -543,7 +605,11 @@ def main(argv: List[str]):
             'max-file-size=',
             'version',
             'only-selected-lang',
-            'group-by-first-letter'
+            'group-by-first-letter',
+            'hash-sha1',
+            'hash-md5',
+            'hash-crc',
+            'arcade'
         ])
     except getopt.GetoptError as e:
         sys.exit(help_msg(e))
@@ -568,6 +634,9 @@ def main(argv: List[str]):
     version_asc = False
     verbose = False
     no_scan = False
+    arcade = False
+    hash_type = 'sha1'
+    hash_types_set = set()
     input_order = False
     selected_regions: List[str] = []
     file_extension = ""
@@ -595,6 +664,7 @@ def main(argv: List[str]):
     global MAX_FILE_SIZE
     global CHUNK_SIZE
     global DEBUG
+    global HASH_TYPE
     for opt, arg in opts:
         if opt in ('-h', '--help'):
             print(help_msg())
@@ -651,6 +721,13 @@ def main(argv: List[str]):
         if opt in ('-e', '--extension'):
             file_extension = arg.strip().lstrip('.')
         no_scan |= opt == '--no-scan'
+        if opt == '--hash-sha1':
+            hash_types_set.add('sha1')
+        if opt == '--hash-md5':
+            hash_types_set.add('md5')
+        if opt == '--hash-crc':
+            hash_types_set.add('crc')
+        arcade |= opt == '--arcade'
         if opt == '--prefer':
             prefer_str = arg
         if opt == '--avoid':
@@ -696,10 +773,74 @@ def main(argv: List[str]):
         if answer.strip() not in ('y', 'Y'):
             sys.exit()
     use_hashes = bool(not no_scan and input_dir)
+    if len(hash_types_set) > 1:
+        sys.exit(help_msg(
+            '--hash-sha1, --hash-md5 and --hash-crc are mutually exclusive'))
+    if no_scan and hash_types_set:
+        sys.exit(help_msg(
+            '--hash-* options are mutually exclusive with --no-scan'))
+    explicit_hash = bool(hash_types_set)
+    if explicit_hash:
+        hash_type = next(iter(hash_types_set))
+    elif no_scan:
+        hash_type = 'none'
+    HASH_TYPE = hash_type
     if file_extension and use_hashes:
         sys.exit(help_msg('extensions cannot be used when scanning'))
+    if no_scan and not file_extension and input_dir:
+        from collections import Counter
+        ext_counter: Counter = Counter()
+        for f in input_dir.iterdir():
+            if not f.is_file():
+                continue
+            ext = f.suffix.lstrip('.').lower()
+            if not ext or ext in INFORMATIONAL_EXTENSIONS:
+                continue
+            ext_counter[ext] += 1
+        total = sum(ext_counter.values())
+        if total:
+            ext, count = ext_counter.most_common(1)[0]
+            if count / total >= 0.9:
+                file_extension = ext
+                print(
+                    'WARNING: --no-scan without -e/--extension: '
+                    'auto-detected ".%s" (%d/%d ROM-like files; '
+                    'informational files ignored). Use -e EXT to override.'
+                    % (ext, count, total),
+                    file=sys.stderr)
+            else:
+                print(
+                    'WARNING: --no-scan without -e/--extension: '
+                    'no dominant extension among ROM-like files '
+                    '(most common: ".%s", %d/%d). '
+                    'Files with no extension will be looked for.'
+                    % (ext, count, total),
+                    file=sys.stderr)
+        else:
+            print(
+                'WARNING: --no-scan without -e/--extension: '
+                'no ROM-like files found in input dir '
+                '(only informational files, or files with no extension).',
+                file=sys.stderr)
     if not dat_file:
         sys.exit(help_msg('DAT file is required'))
+    if arcade:
+        if 'UNK' not in selected_regions:
+            selected_regions.append('UNK')
+        if no_scan:
+            print(
+                'WARNING: --arcade with --no-scan: arcade zips will be '
+                'matched by filename only, with no validation of their '
+                'internal ROM contents. Corrupted, truncated or merged '
+                'zips will be copied silently. --hash-crc or --hash-md5 '
+                'is strongly recommended.',
+                file=sys.stderr)
+        elif not explicit_hash:
+            print(
+                'WARNING: --arcade without an explicit --hash-* option: '
+                'arcade DATs rarely contain SHA1 digests; '
+                'consider --hash-crc or --hash-md5',
+                file=sys.stderr)
     if not selected_regions:
         sys.exit(help_msg('invalid region selection'))
     if (revision_asc or version_asc) and input_order:
@@ -752,7 +893,7 @@ def main(argv: List[str]):
 
     validate_dat(dat_file, use_hashes)
 
-    hash_index: Dict[str, Optional[Path]] = {}
+    hash_index: Dict[str, List[Path]] = {}
     if use_hashes and input_dir:
         hash_index = index_files(input_dir, dat_file)
         if DEBUG:
@@ -914,45 +1055,81 @@ def main(argv: List[str]):
                                 if ALPHABETICAL_REGEX.search(entry.name)
                                 else '#')
             if use_hashes:
-                copied_files = set()
-                num_roms = len(entry.roms)
+                # Count, for each candidate file, how many ROMs of the
+                # entry it contains. Requiring a full match avoids
+                # partial correspondences (e.g. zips sharing only some
+                # CRCs with a different game).
+                file_scores: Dict[Path, int] = {}
+                total_expected = 0
                 for entry_rom in entry.roms:
-                    digest = entry_rom.sha1.lower()
-                    rom_input_path = hash_index[digest]
-                    if rom_input_path:
-                        is_zip = is_zipfile(rom_input_path)
-                        file = rom_input_path.relative_to(input_dir)
-                        if not curr_out_dir:
-                            if rom_input_path not in copied_files:
-                                printed_items.append(str(file))
-                                copied_files.add(rom_input_path)
-                        elif rom_input_path not in copied_files:
-                            if not is_zip and num_roms > 1:
-                                rom_output_dir = curr_out_dir / entry.name
-                            else:
-                                rom_output_dir = curr_out_dir
-                            rom_output_dir.mkdir(
-                                parents=True,
-                                exist_ok=True)
-                            if is_zip:
-                                zip_name = add_extension(entry.name, 'zip')
-                                rom_output_path = rom_output_dir / zip_name
-                            else:
-                                rom_output_path = \
-                                    rom_output_dir / entry_rom.name
-                            transfer_file(
-                                rom_input_path,
-                                rom_output_path,
-                                move,
-                                symlink,
-                                relative,
-                                hardlink)
-                            copied_files.add(rom_input_path)
+                    value = getattr(entry_rom, HASH_TYPE, None)
+                    if not value:
+                        continue
+                    total_expected += 1
+                    for path in hash_index.get(normalize_hash(value), []):
+                        file_scores[path] = file_scores.get(path, 0) + 1
+
+                best_zip: Optional[Path] = None
+                if total_expected and file_scores:
+                    zip_scores = {
+                        p: c for p, c in file_scores.items()
+                        if c == total_expected and is_zipfile(p)
+                    }
+                    if zip_scores:
+                        best_zip = max(zip_scores, key=zip_scores.get)
+
+                if best_zip:
+                    file = best_zip.relative_to(input_dir)
+                    if not curr_out_dir:
+                        printed_items.append(str(file))
                     else:
+                        curr_out_dir.mkdir(parents=True, exist_ok=True)
+                        zip_name = add_extension(entry.name, 'zip')
+                        transfer_file(
+                            best_zip,
+                            curr_out_dir / zip_name,
+                            move,
+                            symlink,
+                            relative,
+                            hardlink)
+                    break
+
+                # No complete ZIP: fall back to per-ROM matching
+                # (loose non-ZIP files on disk)
+                copied_files = set()
+                num_roms = total_expected
+                complete = True
+                for entry_rom in entry.roms:
+                    value = getattr(entry_rom, HASH_TYPE, None)
+                    if not value:
+                        continue
+                    paths = hash_index.get(normalize_hash(value), [])
+                    non_zip = [p for p in paths if not is_zipfile(p)]
+                    if not non_zip:
+                        complete = False
                         log(
                             'WARNING: ROM file [%s] for candidate [%s] '
                             'not found' % (entry_rom.name, entry.name))
-                if copied_files:
+                        break
+                    rom_input_path = non_zip[0]
+                    file = rom_input_path.relative_to(input_dir)
+                    if not curr_out_dir:
+                        printed_items.append(str(file))
+                    else:
+                        if num_roms > 1:
+                            rom_output_dir = curr_out_dir / entry.name
+                        else:
+                            rom_output_dir = curr_out_dir
+                        rom_output_dir.mkdir(parents=True, exist_ok=True)
+                        transfer_file(
+                            rom_input_path,
+                            rom_output_dir / entry_rom.name,
+                            move,
+                            symlink,
+                            relative,
+                            hardlink)
+                    copied_files.add(rom_input_path)
+                if complete and copied_files:
                     break
                 else:
                     log(
@@ -1012,8 +1189,7 @@ def main(argv: List[str]):
             else:
                 printed_items.append(add_extension(entry.name, file_extension))
                 break
-    printed_items.sort()
-    for item in printed_items:
+    for item in sorted(set(printed_items)):
         print(item)
 
 
@@ -1123,6 +1299,12 @@ def help_msg(s: Optional[Union[str, Exception]] = None) -> str:
         '\n\t\t\t\t'
         'Ex.: -r USA,EUR,JPN',
 
+        '\t--arcade\t\t'
+        'Arcade mode. Implies UNK region and allows omitting -r. '
+        'Use with --hash-crc or --hash-md5 for proper validation; '
+        '--no-scan works but does not validate the internal zip contents '
+        '(a warning is emitted).',
+
         '\t-l,--languages=LANGS\t'
         'An optional list of languages separated by commas'
         '\n\t\t\t\t'
@@ -1195,7 +1377,25 @@ def help_msg(s: Optional[Union[str, Exception]] = None) -> str:
 
         '\t--no-scan\t\t'
         'If set, ROMs are not scanned and only file names are used to identify '
-        'candidates',
+        'candidates'
+        '\n\t\t\t\t'
+        'When -e is omitted, the extension is auto-detected from the input '
+        'dir (informational files like .txt/.nfo/.xml are ignored). '
+        'Assumes a flat input directory.',
+
+        '\t--hash-sha1\t\t'
+        'Use SHA1 digests from the DAT for matching (default)',
+
+        '\t--hash-md5\t\t'
+        'Use MD5 digests from the DAT for matching'
+        '\n\t\t\t\t'
+        'Useful for arcade DATs that lack SHA1 digests',
+
+        '\t--hash-crc\t\t'
+        'Use CRC32 digests from the DAT for matching'
+        '\n\t\t\t\t'
+        'Useful for MAME/FBNeo DATs; for ZIPs the stored CRC '
+        'is used without decompressing',
 
         '\t-e,--extension=EXT\t'
         'When not scanning, ROM file names will use this extension'
