@@ -2,6 +2,39 @@
 
 A small utility written in Python that uses No-Intro DATs to generate 1G1R ROM sets
 
+> **This is a fork of [andrebrait/1g1r-romset-generator](https://github.com/andrebrait/1g1r-romset-generator).**
+>
+> The upstream project has been inactive, and this fork extends it with:
+>
+> - Hash selection between **SHA1**, **MD5** and **CRC32** (`--hash-sha1`,
+>   `--hash-md5`, `--hash-crc`), so arcade DATs that only carry MD5 or CRC
+>   digests can be processed.
+> - A dedicated **`--arcade` mode** that implies the `UNK` region and
+>   recommends a hash option for proper validation.
+> - **Merge-aware filtering** — ROMs inherited from a parent set (indicated
+>   by the `merge` attribute in the DAT) are excluded from candidate scoring,
+>   so a 1G1R arcade set contains only the ROMs a game actually owns.
+> - **UNK fallback** — games without any region information (typical of
+>   FB Neo/MAME DATs) become `UNK` candidates instead of being discarded.
+> - **Multi-path hash index** with full-match requirement — if two zips share
+>   some ROMs (e.g. `breakers.zip` and `breakrev.zip`), each one is matched
+>   only to the game whose ROMs it fully contains, eliminating duplicates
+>   in the output.
+> - **`nodump`-aware validation** — DAT entries marked `status="nodump"`
+>   no longer abort validation, since they have no hash by definition.
+> - **Extension auto-detection** with `--no-scan` when `-e` is omitted.
+> - **Deduplicated output** — repeated paths are collapsed before printing
+>   or copying.
+
+> **Acknowledgments**
+>
+> The design, review and documentation of the arcade/hash features described
+> above were developed in collaboration with an AI assistant (**DeepSeek**,
+> by DeepSeek / 深度求索). The implementation, testing and validation were
+> carried out by the fork maintainer. All changes were reviewed, tested
+> against real DATs (No-Intro and FB Neo) and validated before being merged
+> into this fork.
+
 #### Requirements
 
 * Python 3 (tested with versions 3.6+, but probably works on earlier versions)
@@ -10,7 +43,7 @@ A small utility written in Python that uses No-Intro DATs to generate 1G1R ROM s
 #### Usage
 
 For a comprehensive guide on how to use this tool, check out the 
-[wiki page](https://github.com/andrebrait/1g1r-romset-generator/wiki) for this repository.
+[wiki page](https://github.com/andrebrait/1g1r-romset-generator/wiki) for the upstream repository.
 
 ```
 Usage: python3 generate.py [options] -d input_file.dat
@@ -19,6 +52,10 @@ Options:
 # ROM selection and file manipulation:
         -r,--regions=REGIONS    A list of regions separated by commas
                                 Ex.: -r USA,EUR,JPN
+        --arcade                Arcade mode. Implies UNK region and allows omitting -r.
+                                Use with --hash-crc or --hash-md5 for proper validation;
+                                --no-scan works but does not validate the internal zip
+                                contents (a warning is emitted).
         -l,--languages=LANGS    An optional list of languages separated by commas
                                 This is a secondary prioritization criteria, not a filter
                                 Ex.: -l en,es,ru
@@ -46,6 +83,15 @@ Options:
         --max-file-size=BYTES   Sets the maximum file size for header information processing (bytes)
                                 Default: 268435456 (256 MiB)
         --no-scan               If set, ROMs are not scanned and only file names are used to identify candidates
+                                When -e is omitted, the extension is auto-detected from the input dir
+                                (informational files like .txt/.nfo/.xml are ignored).
+                                Assumes a flat input directory.
+        --hash-sha1             Use SHA1 digests from the DAT for matching (default)
+        --hash-md5              Use MD5 digests from the DAT for matching
+                                Useful for arcade DATs that lack SHA1 digests
+        --hash-crc              Use CRC32 digests from the DAT for matching
+                                Useful for MAME/FBNeo DATs; for ZIPs the stored CRC is used
+                                without decompressing
         -e,--extension=EXT      When not scanning, ROM file names will use this extension
                                 Ex.: -e zip
 
@@ -100,6 +146,69 @@ Options:
         --debug                 Logs even more messages (useful when troubleshooting)
 ```
 
+#### Hash selection
+
+By default, the tool reads **SHA1** digests from the DAT and computes SHA1 for
+each ROM on disk. Two other options are available for DATs that do not carry
+SHA1:
+
+| Flag | Algorithm | When to use |
+| :--- | :--- | :--- |
+| `--hash-sha1` | SHA1 (default) | No-Intro console DATs |
+| `--hash-md5` | MD5 | DATs that only carry MD5 (some arcade and custom DATs) |
+| `--hash-crc` | CRC32 | MAME / FB Neo DATs; legacy DATs |
+
+The three flags are mutually exclusive. They are also mutually exclusive with
+`--no-scan` (which matches by file name only).
+
+Notes on `--hash-crc`:
+
+- For **ZIP archives**, the CRC stored in the ZIP central directory is used
+  directly (`ZipInfo.CRC`), so archives are matched without decompressing.
+  This makes `--hash-crc` on ZIPs significantly faster than SHA1 or MD5.
+- For **loose files**, `zlib.crc32` is computed incrementally.
+- CRC values are normalized to lowercase and padded to 8 hex digits, matching
+  the format used in MAME/FB Neo DATs (even when a DAT omits leading zeros).
+
+#### Arcade DAT support
+
+Arcade DATs (MAME, FB Neo) differ from No-Intro console DATs in several ways,
+and the tool handles all of them:
+
+- **No region information.** Arcade `name` attributes are short identifiers
+  (`breakrev`, `kof98`) and `description` has no region tags. Games without
+  any recognizable region automatically become **`UNK`** candidates.
+- **Parent/clone relationships via `romof` and `merge`.** A game with a
+  `romof` attribute inherits ROMs from its parent through `merge="..."`.
+  These inherited ROMs are excluded from the candidate's ROM list, so the
+  resulting set contains only what the game actually owns. The parent set
+  (typically a BIOS like `neogeo`) is indexed normally and can be included
+  in the output with `--no-bios` disabled.
+- **`nodump` entries.** DATs often list `status="nodump"` entries for ROMs
+  that were never dumped. These have no hash and are silently skipped during
+  validation, indexing and matching.
+- **Shared ROMs between sets.** Two games can share some ROMs (e.g.
+  `breakers.zip` and `breakrev.zip` have four identical files). The tool
+  requires a **full match** to accept a zip as a valid candidate for a game,
+  so it will not misassign a shared zip to the wrong entry.
+- **`--no-scan` semantics.** In arcade, `--no-scan` matches by ZIP filename
+  only and does not validate the contents. A warning is emitted and
+  `--hash-crc` / `--hash-md5` is strongly recommended.
+
+The `--arcade` flag bundles the conveniences above:
+
+- Implies `UNK` region, so `-r UNK` does not need to be passed explicitly
+- Allows running without `-r` at all
+- Warns if `--no-scan` is used (contents will not be validated)
+- Warns if no explicit `--hash-*` is given (arcade DATs rarely contain SHA1)
+
+Example:
+
+```bash
+python3 generate.py --arcade --hash-crc --no-bios --prefer-parents \
+    -d fbneo.dat -i /path/to/roms -o /path/to/output
+```
+
 #### Available Regions/Countries and Languages for selection and filtering
 
 According to [No-Intro Naming Convention documents](https://wiki.no-intro.org/index.php?title=Naming_Convention#Region), ROMs are ordered by flags, wich determines it's countries as far as it's main regions. It is put in parentheses on the DAT files, but this is unneeded for using the tool. While full country names are used at current convention (since 2017), this tool uses old three letters pattern, as show at example above. 
@@ -137,14 +246,14 @@ Multi/Major region codes:
         - (Europe) - EUR, en + es + da + de + fi + fr + el + it + nl + no + sv;
         - (United States/USA) - USA, en;
         - (Japan) - JPN, ja;
-        - (Unknow) - UNK,
+        - (Unknow) - UNK, en | Also used as fallback for arcade DATs
+                                    without region information;
         - (World) - EUR or USA or JPN.
  ```
  
 About avaliable languages, the same methodology mentioned above is applied - but usually abranges a very widely range of possibilities, since a game targeted to specific region can cover a variety of languages on the same ROM, as part of it's original code. To this, please refeer to [ISO 639-1 Code List](http://en.wikipedia.org/wiki/List_of_ISO_639-1_codes).
 
 If the list of regions nor languages specified as filters becomes wider than the avaliable at the input_file.dat, the tool will just skip/ignore the unnecessary arguments, working only with the matched ones.
-
 
 #### Motivation
 
